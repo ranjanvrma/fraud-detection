@@ -8,6 +8,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY fraud_detection/ fraud_detection/
 COPY app.py .
 COPY models/ models/
+COPY reports/ reports/
+COPY samples/ samples/
 
 EXPOSE 8501
 

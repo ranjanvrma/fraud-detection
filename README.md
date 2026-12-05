@@ -15,23 +15,39 @@ Classify a transaction as genuine or fraudulent, prioritizing **recall** — in 
 ## Architecture
 
 ```
-                 ┌────────────────────┐
-                 │   train.py         │  reproducible training pipeline
-                 │  (RF vs XGBoost)   │  → models/*.pkl + reports/*
-                 └─────────┬──────────┘
-                           │ loads
-        ┌──────────────────┴────────────────────┐
-        │                                       │
-┌───────▼─────────┐                   ┌─────────▼──────────┐
-│  FastAPI (api/) │  /predict /health │  Streamlit (app.py)│
-│  REST service   │                   │  Interactive UI    │
-└───────┬─────────┘                   └─────────┬──────────┘
-        │                                       │
-        └─────── fraud_detection/features.py ───┘
-              shared feature engineering (single source of truth)
+┌────────────────────┐
+│   train.py         │  reproducible training pipeline
+│  (RF vs XGBoost)   │  → models/*.pkl + reports/*
+└─────────┬──────────┘
+          │ loads
+┌─────────▼──────────────────────────┐        HTTP / JSON        ┌────────────────────────┐
+│  FastAPI service (api/)            │ ◄──────────────────────── │  Streamlit UI (app.py) │
+│  /predict · /predict/batch         │   fraud_detection/        │  FraudBackend client   │
+│  /model-info · /health             │   client.py               │  (API → local fallback)│
+└─────────┬──────────────────────────┘                           └───────────┬────────────┘
+          └───────────── fraud_detection/features.py + scoring.py ───────────┘
+                  shared feature engineering & risk scoring (single source of truth)
 ```
 
-Both services run in Docker via `docker-compose.yml`.
+The Streamlit app is a **pure client of the REST API** whenever `API_URL` is set (this is how
+`docker compose up` wires it). When no API is reachable — e.g. the public Streamlit Cloud demo —
+it transparently falls back to running the *same* scoring code in-process, so the demo always works.
+The header pill in the UI shows which mode is active.
+
+### UI highlights
+
+- **Analyze** — one-click scenario presets, animated risk gauge, "why this score" reason chips, money-flow and feature-importance charts
+- **Batch scoring** — upload a CSV (or load the bundled sample) and score thousands of rows in one API call, with a risk-mix donut, sortable results table and CSV export
+- **Model & API** — live model comparison, evaluation plots, feature importances and a curl example
+
+### API endpoints
+
+| Method | Path | Purpose |
+|---|---|---|
+| `POST` | `/predict` | Score one transaction |
+| `POST` | `/predict/batch` | Score up to 5,000 transactions |
+| `GET` | `/model-info` | Model type, feature importances, saved evaluation metrics |
+| `GET` | `/health` | Liveness check |
 
 ## Dataset
 
@@ -55,11 +71,11 @@ data/paysim.csv
 ## Project Structure
 
 ```
-fraud_detection/     shared feature-engineering module (used by train, API, and app)
+fraud_detection/     shared package: features.py, scoring.py (risk bands), client.py (API client w/ local fallback)
 train.py             reproducible training + evaluation pipeline
 api/                 FastAPI service (main.py, Dockerfile)
-app.py               Streamlit UI (single-transaction + batch CSV scoring)
-tests/               pytest unit + API tests
+app.py               Streamlit UI — a client of the API (analyze, batch scoring, model & API tabs)
+tests/               pytest unit + API + client-fallback tests
 reports/             metrics.json, model_comparison.md, confusion matrix, ROC curve
 samples/             sample CSV for testing the batch-upload feature
 notebook/            original EDA + model exploration notebook
@@ -68,7 +84,7 @@ models/              serialized model + column order
 
 ## Sample Test Data
 
-[`samples/test_transactions.csv`](samples/test_transactions.csv) contains 55 example transactions — a mix of low-risk (everyday payments/deposits) and high-risk (near-full-balance transfers/cash-outs to empty accounts) rows. Upload it in the **Batch Upload** tab of the app to see the model score a realistic spread of LOW/MEDIUM/HIGH risk transactions.
+[`samples/test_transactions.csv`](samples/test_transactions.csv) contains 55 example transactions — a mix of low-risk (everyday payments/deposits) and high-risk (near-full-balance transfers/cash-outs to empty accounts) rows. Click **Load sample data** in the **Batch scoring** tab of the app to see the model score a realistic spread of LOW/MEDIUM/HIGH risk transactions.
 
 ## Running Locally
 
@@ -76,16 +92,24 @@ models/              serialized model + column order
 pip install -r requirements.txt
 ```
 
-**Streamlit app:**
-```bash
-streamlit run app.py
-```
-
 **FastAPI service:**
 ```bash
 uvicorn api.main:app --reload
 ```
 Docs at `http://localhost:8000/docs`.
+
+**Streamlit app** (standalone — scores with the in-process model):
+```bash
+streamlit run app.py
+```
+
+**Streamlit app as a client of the API** (start the API first):
+```bash
+# macOS / Linux
+API_URL=http://localhost:8000 streamlit run app.py
+# Windows PowerShell
+$env:API_URL="http://localhost:8000"; streamlit run app.py
+```
 
 **Retrain the model:**
 ```bash
@@ -103,7 +127,7 @@ pytest
 docker compose up --build
 ```
 
-- Streamlit UI → `http://localhost:8501`
+- Streamlit UI → `http://localhost:8501` (talks to the API over the compose network via `API_URL=http://api:8000`)
 - FastAPI service → `http://localhost:8000`
 
 ## API Example
@@ -116,12 +140,20 @@ curl -X POST http://localhost:8000/predict \
 
 ```json
 {
-  "fraud_probability": 0.87,
-  "risk_score": 100.0,
+  "fraud_probability": 0.1055,
+  "risk_score": 52.74,
   "risk_level": "HIGH RISK",
-  "reasons": ["Sender account nearly drained", "Historically higher-risk transaction type"]
+  "reasons": [
+    "High amount relative to sender balance",
+    "Sender account nearly drained",
+    "Receiver account started empty",
+    "Historically higher-risk transaction type"
+  ],
+  "features": { "newbalanceOrig": 500.0, "amount_to_balance_ratio": 0.9473, "sender_drained": 1.0, "...": "..." }
 }
 ```
+
+`risk_score` is the fraud probability scaled by a 0.20 cap (so 0.20 → 100%); bands are LOW < 10, MEDIUM < 25, HIGH ≥ 25.
 
 ## Tech Stack
 

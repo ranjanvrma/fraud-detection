@@ -8,6 +8,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY fraud_detection/ fraud_detection/
 COPY api/ api/
 COPY models/ models/
+COPY reports/metrics.json reports/metrics.json
 
 EXPOSE 8000
 

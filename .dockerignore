@@ -2,7 +2,6 @@
 .git/
 data/
 notebook/
-reports/
 tests/
 .pytest_cache/
 __pycache__/

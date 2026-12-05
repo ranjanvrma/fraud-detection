@@ -10,28 +10,27 @@ from contextlib import asynccontextmanager
 from typing import Literal
 
 import joblib
-import pandas as pd
 from fastapi import FastAPI
 from pydantic import BaseModel, Field
 
-from fraud_detection.features import engineer_features, fraud_reasons
+from fraud_detection.scoring import model_info, prepare_model, score_batch, score_one
 
 MODEL_PATH = "models/fraud_model.pkl"
 COLUMNS_PATH = "models/model_columns.pkl"
-SCORE_CAP = 0.20  # matches app.py: fraud_prob / 0.20, capped at 100%
+MAX_BATCH = 5000
 
 _state = {}
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    _state["model"] = joblib.load(MODEL_PATH)
+    _state["model"] = prepare_model(joblib.load(MODEL_PATH))
     _state["columns"] = joblib.load(COLUMNS_PATH)
     yield
     _state.clear()
 
 
-app = FastAPI(title="Fraud Risk API", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="Fraud Risk API", version="1.1.0", lifespan=lifespan)
 
 
 class TransactionRequest(BaseModel):
@@ -47,6 +46,15 @@ class TransactionResponse(BaseModel):
     risk_score: float
     risk_level: Literal["LOW RISK", "MEDIUM RISK", "HIGH RISK"]
     reasons: list[str]
+    features: dict[str, float]
+
+
+class BatchRequest(BaseModel):
+    transactions: list[TransactionRequest] = Field(..., min_length=1, max_length=MAX_BATCH)
+
+
+class BatchResponse(BaseModel):
+    results: list[TransactionResponse]
 
 
 @app.get("/health")
@@ -54,30 +62,17 @@ def health():
     return {"status": "ok", "model_loaded": "model" in _state}
 
 
+@app.get("/model-info")
+def get_model_info():
+    return model_info(_state["model"], _state["columns"])
+
+
 @app.post("/predict", response_model=TransactionResponse)
 def predict(tx: TransactionRequest):
-    row = engineer_features(
-        tx.step, tx.type, tx.amount, tx.sender_balance, tx.receiver_balance
-    )
-    input_df = pd.DataFrame([row]).reindex(columns=_state["columns"], fill_value=0)
+    return score_one(_state["model"], _state["columns"], tx.model_dump())
 
-    fraud_prob = float(_state["model"].predict_proba(input_df)[0][1])
-    score = min(fraud_prob / SCORE_CAP, 1.0) * 100
 
-    if score < 10:
-        risk_level = "LOW RISK"
-    elif score < 25:
-        risk_level = "MEDIUM RISK"
-    else:
-        risk_level = "HIGH RISK"
-
-    reasons = fraud_reasons(
-        tx.type, row["amount_to_balance_ratio"], row["sender_drained"], row["dest_was_zero"]
-    )
-
-    return TransactionResponse(
-        fraud_probability=fraud_prob,
-        risk_score=round(score, 2),
-        risk_level=risk_level,
-        reasons=reasons,
-    )
+@app.post("/predict/batch", response_model=BatchResponse)
+def predict_batch(batch: BatchRequest):
+    rows = [tx.model_dump() for tx in batch.transactions]
+    return {"results": score_batch(_state["model"], _state["columns"], rows)}
